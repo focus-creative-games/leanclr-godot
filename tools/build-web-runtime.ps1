@@ -2,6 +2,7 @@ param(
     [string]$RuntimeSource = (Join-Path $PSScriptRoot '../extern/leanclr'),
     [string]$Emsdk = (Join-Path $PSScriptRoot '../.tools/emsdk'),
     [switch]$Aot,
+    [switch]$Enable3D,
     [int]$Jobs = 8
 )
 $ErrorActionPreference = 'Stop'
@@ -34,11 +35,20 @@ Run 'cmake' @('--build', "$logs/runtime", '--parallel', "$Jobs") 'build-runtime'
 $env:PYTHONPATH = "$root/.tools/scons"
 $env:LEANCLR_GODOT_RUNTIME = "$logs/runtime"
 $env:LEANCLR_GODOT_SOURCE = $RuntimeSource
-Run 'python' @('-m', 'SCons', '-C', $godot, 'platform=web', 'target=template_release', 'arch=wasm32',
+$sconsArgs = @(
+    '-m', 'SCons', '-C', $godot, 'platform=web', 'target=template_release', 'arch=wasm32',
     'module_mono_enabled=yes', 'modules_enabled_by_default=no', 'module_gdscript_enabled=yes', 'module_freetype_enabled=yes',
     'module_svg_enabled=yes', 'module_text_server_fb_enabled=yes', 'module_godot_physics_2d_enabled=yes',
+    'module_websocket_enabled=yes',
     'threads=no', 'dlink_enabled=no', 'initial_memory=128', 'debug_symbols=no', 'optimize=none', 'use_lto=no',
-    'extra_suffix=leanclr_m3', "-j$Jobs") 'build-template'
+    "-j$Jobs"
+)
+if ($Enable3D) {
+    $sconsArgs += @('disable_3d=no', 'module_godot_physics_3d_enabled=yes', 'extra_suffix=leanclr_m3_3d')
+} else {
+    $sconsArgs += @('disable_3d=yes', 'extra_suffix=leanclr_m3')
+}
+Run 'python' $sconsArgs 'build-template'
 Write-Host 'Web LeanCLR publication template built.'
 
 $mode = if ($Aot) { 'mixed' } else { 'interpreter' }
