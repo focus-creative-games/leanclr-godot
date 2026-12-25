@@ -63,6 +63,8 @@ if (args.Length == 2 && args[0] == "--scripts")
                 _ = signature.ReadSignatureHeader();
                 return signature.ReadCompressedInteger() == 0;
             });
+            if (abstractType && (name.Contains('`') || !type.GetDeclaringType().IsNil))
+                continue;
             if (name.Contains('`') || !type.GetDeclaringType().IsNil || (!abstractType && !constructor))
                 throw new InvalidDataException("Publication requires a non-generic, top-level script with a public parameterless constructor: " + name);
             scripts.Add(new { type = string.IsNullOrEmpty(ns) ? name : ns + "." + name, path, abstractType });
