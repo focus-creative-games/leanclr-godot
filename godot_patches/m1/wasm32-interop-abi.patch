@@ -1,0 +1,131 @@
+diff --git a/modules/mono/interop_types.h b/modules/mono/interop_types.h
+index 0000000..1111111 100644
+--- a/modules/mono/interop_types.h
++++ b/modules/mono/interop_types.h
+@@ -59,13 +59,13 @@ typedef struct {
+ #define GODOT_STRING_SIZE sizeof(void *)
+ 
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_STRING_SIZE];
++	void *_ptr;
+ } godot_string;
+ 
+ #define GODOT_STRING_NAME_SIZE sizeof(void *)
+ 
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_STRING_NAME_SIZE];
++	void *_ptr;
+ } godot_string_name;
+ 
+ #define GODOT_PACKED_ARRAY_SIZE (2 * sizeof(void *))
+@@ -174,13 +174,13 @@ typedef struct {
+ #define GODOT_NODE_PATH_SIZE sizeof(void *)
+ 
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_NODE_PATH_SIZE];
++	void *_ptr;
+ } godot_node_path;
+ 
+ #define GODOT_RID_SIZE sizeof(uint64_t)
+ 
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_RID_SIZE];
++	uint64_t _id;
+ } godot_rid;
+ 
+ // Alignment hardcoded in `core/variant/callable.h`.
+diff --git a/modules/mono/glue/runtime_interop.cpp b/modules/mono/glue/runtime_interop.cpp
+index 0000000..1111111 100644
+--- a/modules/mono/glue/runtime_interop.cpp
++++ b/modules/mono/glue/runtime_interop.cpp
+@@ -66,12 +66,53 @@ bool godotsharp_dotnet_module_is_initialized() {
+ 	return GDMono::get_singleton()->is_initialized();
+ }
+ 
++#ifdef _3D_DISABLED
++class GodotSharpDisabledMethodBind final : public MethodBind {
++protected:
++	Variant::Type _gen_argument_type(int p_arg) const override { return Variant::NIL; }
++	PropertyInfo _gen_argument_type_info(int p_arg) const override { return PropertyInfo(); }
++
++public:
++#ifdef DEBUG_ENABLED
++	GodotTypeInfo::Metadata get_argument_meta(int p_arg) const override { return GodotTypeInfo::METADATA_NONE; }
++#endif
++	Variant call(Object *p_object, const Variant **p_args, int p_arg_count, Callable::CallError &r_error) const override {
++		ERR_PRINT("Attempted to call a disabled 3D MethodBind in a disable_3d=yes build.");
++		r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
++		return Variant();
++	}
++	void validated_call(Object *p_object, const Variant **p_args, Variant *r_ret) const override {
++		ERR_PRINT("Attempted to call a disabled 3D MethodBind in a disable_3d=yes build.");
++	}
++	void ptrcall(Object *p_object, const void **p_args, void *r_ret) const override {
++		ERR_PRINT("Attempted to call a disabled 3D MethodBind in a disable_3d=yes build.");
++	}
++};
++
++static MethodBind *_godotsharp_get_disabled_method_bind_sentinel() {
++	static GodotSharpDisabledMethodBind sentinel;
++	return &sentinel;
++}
++#endif
++
+ MethodBind *godotsharp_method_bind_get_method(const StringName *p_classname, const StringName *p_methodname) {
+-	return ClassDB::get_method(*p_classname, *p_methodname);
++	MethodBind *mb = ClassDB::get_method(*p_classname, *p_methodname);
++#ifdef _3D_DISABLED
++	if (!mb && ClassDB::class_exists(*p_classname)) {
++		return _godotsharp_get_disabled_method_bind_sentinel();
++	}
++#endif
++	return mb;
+ }
+ 
+ MethodBind *godotsharp_method_bind_get_method_with_compatibility(const StringName *p_classname, const StringName *p_methodname, uint64_t p_hash) {
+-	return ClassDB::get_method_with_compatibility(*p_classname, *p_methodname, p_hash);
++	MethodBind *mb = ClassDB::get_method_with_compatibility(*p_classname, *p_methodname, p_hash);
++#ifdef _3D_DISABLED
++	if (!mb && ClassDB::class_exists(*p_classname)) {
++		return _godotsharp_get_disabled_method_bind_sentinel();
++	}
++#endif
++	return mb;
+ }
+ 
+ godotsharp_class_creation_func godotsharp_get_class_constructor(const StringName *p_classname) {
+@@ -86,9 +127,9 @@ Object *godotsharp_engine_get_singleton(const String *p_name) {
+ 	return Engine::get_singleton()->get_singleton_object(*p_name);
+ }
+ 
+-int32_t godotsharp_stack_info_vector_resize(
++int64_t godotsharp_stack_info_vector_resize(
+ 		Vector<ScriptLanguage::StackInfo> *p_stack_info_vector, int p_size) {
+-	return (int32_t)p_stack_info_vector->resize(p_size);
++	return (int64_t)p_stack_info_vector->resize(p_size);
+ }
+ 
+ void godotsharp_stack_info_vector_destroy(
+@@ -217,9 +258,9 @@ void godotsharp_internal_refcounted_disposed(Object *p_ptr, GCHandleIntPtr p_gch
+ 	}
+ }
+ 
+-int32_t godotsharp_internal_signal_awaiter_connect(Object *p_source, StringName *p_signal, Object *p_target, GCHandleIntPtr p_awaiter_handle_ptr) {
++int64_t godotsharp_internal_signal_awaiter_connect(Object *p_source, StringName *p_signal, Object *p_target, GCHandleIntPtr p_awaiter_handle_ptr) {
+ 	StringName signal = p_signal ? *p_signal : StringName();
+-	return (int32_t)gd_mono_connect_signal_awaiter(p_source, signal, p_target, p_awaiter_handle_ptr);
++	return (int64_t)gd_mono_connect_signal_awaiter(p_source, signal, p_target, p_awaiter_handle_ptr);
+ }
+ 
+ GCHandleIntPtr godotsharp_internal_unmanaged_get_script_instance_managed(Object *p_unmanaged, bool *r_has_cs_script_instance) {
+@@ -1151,8 +1192,8 @@ void godotsharp_array_remove_at(Array *p_self, int32_t p_index) {
+ 	p_self->remove_at(p_index);
+ }
+ 
+-int32_t godotsharp_array_resize(Array *p_self, int32_t p_new_size) {
+-	return (int32_t)p_self->resize(p_new_size);
++int64_t godotsharp_array_resize(Array *p_self, int32_t p_new_size) {
++	return (int64_t)p_self->resize(p_new_size);
+ }
+ 
+ void godotsharp_array_reverse(Array *p_self) {
