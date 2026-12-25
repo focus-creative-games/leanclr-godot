@@ -13,8 +13,10 @@
 #include "core/os/thread.h"
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 #ifdef WEB_ENABLED
 #include <emscripten/heap.h>
@@ -139,6 +141,144 @@ uint64_t thread_id(void *) {
 	return static_cast<uint64_t>(Thread::get_caller_id());
 }
 
+
+void set_ptr_return(LeanclrStackObject *ret, void *ptr) {
+	if (ret) {
+		uint64_t value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+		leanclr_set_return_value(ret, &value, sizeof(value));
+	}
+}
+
+void ucrtbase_malloc_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *ret, LeanclrException **) {
+	size_t offset = 0;
+	uintptr_t size = 0;
+	leanclr_get_argument(args, &offset, &size, sizeof(size));
+	set_ptr_return(ret, std::malloc(size ? static_cast<size_t>(size) : size_t(1)));
+}
+
+void ucrtbase_calloc_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *ret, LeanclrException **) {
+	size_t offset = 0;
+	uintptr_t num = 0;
+	uintptr_t size = 0;
+	leanclr_get_argument(args, &offset, &num, sizeof(num));
+	leanclr_get_argument(args, &offset, &size, sizeof(size));
+	set_ptr_return(ret, std::calloc(num ? static_cast<size_t>(num) : size_t(1), size ? static_cast<size_t>(size) : size_t(1)));
+}
+
+void ucrtbase_realloc_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *ret, LeanclrException **) {
+	size_t offset = 0;
+	void *old_ptr = nullptr;
+	uintptr_t size = 0;
+	leanclr_get_argument(args, &offset, &old_ptr, sizeof(old_ptr));
+	leanclr_get_argument(args, &offset, &size, sizeof(size));
+	set_ptr_return(ret, std::realloc(old_ptr, size ? static_cast<size_t>(size) : size_t(1)));
+}
+
+void ucrtbase_free_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *, LeanclrException **) {
+	size_t offset = 0;
+	void *ptr = nullptr;
+	leanclr_get_argument(args, &offset, &ptr, sizeof(ptr));
+	std::free(ptr);
+}
+
+struct AlignedAllocHeader {
+	void *raw;
+	size_t size;
+};
+
+void *aligned_malloc_impl(size_t size, size_t alignment) {
+	if (alignment < alignof(AlignedAllocHeader)) {
+		alignment = alignof(AlignedAllocHeader);
+	}
+	if ((alignment & (alignment - 1)) != 0) {
+		return nullptr;
+	}
+	const size_t alloc_size = size ? size : size_t(1);
+	if (alloc_size > SIZE_MAX - alignment - sizeof(AlignedAllocHeader)) {
+		return nullptr;
+	}
+	void *raw = std::malloc(alloc_size + alignment + sizeof(AlignedAllocHeader));
+	if (!raw) {
+		return nullptr;
+	}
+	uintptr_t base = reinterpret_cast<uintptr_t>(raw) + sizeof(AlignedAllocHeader);
+	uintptr_t aligned = (base + alignment - 1) & ~(alignment - 1);
+	auto *header = reinterpret_cast<AlignedAllocHeader *>(aligned) - 1;
+	header->raw = raw;
+	header->size = size;
+	return reinterpret_cast<void *>(aligned);
+}
+
+void aligned_free_impl(void *ptr) {
+	if (!ptr) {
+		return;
+	}
+	auto *header = reinterpret_cast<AlignedAllocHeader *>(ptr) - 1;
+	std::free(header->raw);
+}
+
+void *aligned_realloc_impl(void *ptr, size_t new_size, size_t alignment) {
+	if (!ptr) {
+		return aligned_malloc_impl(new_size, alignment);
+	}
+	void *next = aligned_malloc_impl(new_size, alignment);
+	if (!next) {
+		return nullptr;
+	}
+	auto *old_header = reinterpret_cast<AlignedAllocHeader *>(ptr) - 1;
+	const size_t copy_bytes = old_header->size < new_size ? old_header->size : new_size;
+	if (copy_bytes > 0) {
+		std::memcpy(next, ptr, copy_bytes);
+	}
+	std::free(old_header->raw);
+	return next;
+}
+
+void ucrtbase_aligned_malloc_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *ret, LeanclrException **) {
+	size_t offset = 0;
+	uintptr_t size = 0;
+	uintptr_t alignment = 0;
+	leanclr_get_argument(args, &offset, &size, sizeof(size));
+	leanclr_get_argument(args, &offset, &alignment, sizeof(alignment));
+	set_ptr_return(ret, aligned_malloc_impl(static_cast<size_t>(size), static_cast<size_t>(alignment)));
+}
+
+void ucrtbase_aligned_realloc_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *ret, LeanclrException **) {
+	size_t offset = 0;
+	void *old_ptr = nullptr;
+	uintptr_t size = 0;
+	uintptr_t alignment = 0;
+	leanclr_get_argument(args, &offset, &old_ptr, sizeof(old_ptr));
+	leanclr_get_argument(args, &offset, &size, sizeof(size));
+	leanclr_get_argument(args, &offset, &alignment, sizeof(alignment));
+	set_ptr_return(ret, aligned_realloc_impl(old_ptr, static_cast<size_t>(size), static_cast<size_t>(alignment)));
+}
+
+void ucrtbase_aligned_free_invoker(LeanclrMethodPointer, const LeanclrMethodInfo *, const LeanclrStackObject *args, LeanclrStackObject *, LeanclrException **) {
+	size_t offset = 0;
+	void *ptr = nullptr;
+	leanclr_get_argument(args, &offset, &ptr, sizeof(ptr));
+	aligned_free_impl(ptr);
+}
+
+void register_native_memory_pinvokes() {
+	static bool registered = false;
+	if (registered) {
+		return;
+	}
+	registered = true;
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::malloc", nullptr, ucrtbase_malloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::calloc", nullptr, ucrtbase_calloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::realloc", nullptr, ucrtbase_realloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::free", nullptr, ucrtbase_free_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::_aligned_malloc", nullptr, ucrtbase_aligned_malloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::_aligned_realloc", nullptr, ucrtbase_aligned_realloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ucrtbase::_aligned_free", nullptr, ucrtbase_aligned_free_invoker);
+	leanclr_register_pinvoke_func("Interop/Ole32::CoTaskMemAlloc", nullptr, ucrtbase_malloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ole32::CoTaskMemRealloc", nullptr, ucrtbase_realloc_invoker);
+	leanclr_register_pinvoke_func("Interop/Ole32::CoTaskMemFree", nullptr, ucrtbase_free_invoker);
+}
+
 template <size_t Index, typename Function>
 struct Callback;
 
@@ -190,6 +330,7 @@ bool initialize() {
 		std::_Exit(78);
 	}
 	owner_thread = thread_id(nullptr);
+	register_native_memory_pinvokes();
 	LeanclrEngineConfig config{};
 	config.size = sizeof(config);
 	config.abi_version = LEANCLR_ENGINE_ABI_VERSION;
