@@ -12,12 +12,21 @@ if(EMSCRIPTEN)
 else()
     set(LEANCLR_HOST NATIVE CACHE STRING "" FORCE)
 endif()
+if(APPLE)
+    # Godot also embeds zlib; when libgodot.a and libleanclr.a are linked together
+    # on Apple embedded targets (e.g. iOS via libtool -static), prefix LeanCLR's
+    # vendored zlib so it never collides with Godot's thirdparty/zlib.
+    set(LEANCLR_PREFIX_ZLIB ON CACHE BOOL "" FORCE)
+endif()
 set(LEANCLR_GC_DEBUG OFF CACHE BOOL "")
 set(LEANCLR_ENABLE_CPP_EXCEPTIONS OFF CACHE BOOL "")
 add_subdirectory("${LEANCLR_SOURCE_DIR}/src/runtime" runtime)
 set_property(SOURCE "${LEANCLR_SOURCE_DIR}/src/runtime/bcl/coreclr-net10/pinvokes/coreclr_qcall.cpp"
     TARGET_DIRECTORY leanclr-bcl-coreclr-net10-objects APPEND PROPERTY COMPILE_DEFINITIONS "GetCPInfo=leanclr_net10_GetCPInfo")
-add_library(leanclr-godot-calli STATIC "${ROOT}/build/m1/calli/calli_bridges.cpp" "${ROOT}/build/m1/calli/modules.cpp")
+set(LEANCLR_GODOT_CALLI_DIR "${ROOT}/build/m1/calli" CACHE PATH "Directory containing calli_bridges.cpp and modules.cpp")
+add_library(leanclr-godot-calli STATIC
+    "${LEANCLR_GODOT_CALLI_DIR}/calli_bridges.cpp"
+    "${LEANCLR_GODOT_CALLI_DIR}/modules.cpp")
 set(LEANCLR_GODOT_AOT_DIR "" CACHE PATH "Optional LeanAOT generated gameplay sources")
 if(LEANCLR_GODOT_AOT_DIR)
     file(GLOB AOT_SOURCES CONFIGURE_DEPENDS "${LEANCLR_GODOT_AOT_DIR}/*.cpp")

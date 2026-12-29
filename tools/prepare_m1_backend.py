@@ -1,4 +1,5 @@
 """Prepare the publication-only Godot backend and typed reverse callbacks."""
+import argparse
 from pathlib import Path
 import hashlib
 import json
@@ -6,6 +7,11 @@ import re
 import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--calli-dir', type=Path, default=None,
+                    help='Optional directory containing calli_bridges.json and receiving generated modules.cpp (defaults to build/m1/calli)')
+args = parser.parse_args()
+calli_dir = (args.calli_dir or (ROOT / 'build/m1/calli')).resolve()
 godot = ROOT / 'extern/godot'
 module = godot / 'modules/mono'
 patches = ROOT / 'godot_patches/m1'
@@ -73,7 +79,7 @@ if leanclr_runtime and not env.editor_build:
                         env.File(os.path.join(leanclr_runtime, "runtime/libleanclr.a"))])
 '''
     scsub.write_text(text, encoding='utf-8', newline='\n')
-registry = ROOT / 'build/m1/calli/modules.cpp'
+registry = calli_dir / 'modules.cpp'
 registry.write_text('''// Generated registry; no runtime object layout is consumed by the host.
 #include "metadata/rt_metadata.h"
 extern const leanclr::metadata::RtCalliBridge g_calli_bridges[];
@@ -97,7 +103,7 @@ lock = json.loads((ROOT / 'dependencies.json').read_text(encoding='utf-8'))
 contract = [lock['godot']['commit'], lock['leanclr']['commit'],
     hashlib.sha256((ROOT / 'build/m1/managed/GodotSharp/bin/Release/net10.0/GodotSharp.dll').read_bytes()).hexdigest(),
     lock['corelib']['native_sha256'], lock['corelib']['wasm_sha256'],
-    hashlib.sha256((ROOT / 'build/m1/calli/calli_bridges.json').read_bytes()).hexdigest()]
+    hashlib.sha256((calli_dir / 'calli_bridges.json').read_bytes()).hexdigest()]
 with registry.open('a', encoding='utf-8') as output:
     output.write('extern "C" const char* leanclr_godot_contract(unsigned index) {\n static const char* values[] = {' +
                  ','.join(json.dumps(value) for value in contract) + '};\n return index < 6 ? values[index] : "";\n}\n')

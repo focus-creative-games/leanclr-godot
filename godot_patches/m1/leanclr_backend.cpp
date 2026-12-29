@@ -16,7 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) && defined(__EMSCRIPTEN__)
 #include <emscripten/heap.h>
 #endif
 
@@ -240,7 +240,7 @@ bool initialize() {
 
 void shutdown() {
 	if (session) {
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) && defined(__EMSCRIPTEN__)
 		print_line("LEANCLR_WASM_MEMORY bytes=" + itos(emscripten_get_heap_size()));
 #endif
 		LeanclrEngineError error{};
