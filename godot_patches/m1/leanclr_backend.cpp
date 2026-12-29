@@ -15,12 +15,42 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) && defined(__EMSCRIPTEN__)
+#include "modules/modules_enabled.gen.h"
+
 #include <emscripten/heap.h>
+#ifdef MODULE_MINIGAME_SDK_ENABLED
+extern "C" void godot_js_mg_report_log(const char *p_level, const char *p_message);
+#endif
 #endif
 
+typedef int32_t (*LeanclrGodotAotModuleFilterFn)(
+		void *user_data,
+		const char *module_name,
+		const char *expected_sha256,
+		uint32_t method_def_count);
+
+struct LeanclrGodotAotFilterSummary {
+	uint32_t linked_module_count;
+	uint32_t active_module_count;
+	uint32_t fallback_module_count;
+	uint32_t active_method_def_count;
+	uint32_t active_generic_count;
+	uint32_t excluded_generic_count;
+};
+
 extern "C" const void *leanclr_godot_m1_modules();
+extern "C" const void *leanclr_godot_build_aot_modules(
+		int32_t disable_all,
+		LeanclrGodotAotModuleFilterFn module_filter,
+		LeanclrGodotAotModuleFilterFn ref_module_check,
+		void *user_data,
+		LeanclrGodotAotFilterSummary *out_summary);
+extern "C" const char *leanclr_godot_aot_expected_sha256(const char *module_name);
+extern "C" uint64_t leanclr_godot_aot_hit_count();
+extern "C" void leanclr_godot_aot_record_hit();
 extern "C" bool leanclr_godot_aot_counters(uint64_t *steps, uint64_t *benchmarks);
 extern "C" const char *leanclr_godot_contract(unsigned index);
 extern "C" const char *leanclr_godot_aot_assembly_sha256();
@@ -37,9 +67,113 @@ std::array<const LeanclrMethodInfo *, 37> methods{};
 std::array<const char *, 37> method_names{};
 const LeanclrMethodInfo *report_exception = nullptr;
 Dictionary payload_hashes;
+Dictionary payload_manifest;
+String payload_root;
+
+bool hex_sha256_equal(const String &a, const String &b) {
+	return a.length() == 64 && b.length() == 64 && a.to_lower() == b.to_lower();
+}
+
+String join_csv_or_none(const Vector<String> &items) {
+	if (items.is_empty()) {
+		return "none";
+	}
+	String out;
+	for (int i = 0; i < items.size(); ++i) {
+		if (i > 0) {
+			out += ",";
+		}
+		out += items[i];
+	}
+	return out;
+}
+
+struct AotFilterContext {
+	Dictionary disabled_modules;
+	Vector<String> active_modules;
+	Vector<String> fallback_modules;
+};
+
+int32_t aot_module_filter_cb(void *user_data, const char *module_name, const char *expected_sha256, uint32_t) {
+	auto *ctx = static_cast<AotFilterContext *>(user_data);
+	const String name = module_name ? String::utf8(module_name) : String();
+	if (name.is_empty()) {
+		return 0;
+	}
+	const String expected = expected_sha256 ? String::utf8(expected_sha256) : String();
+	const String actual = String(payload_hashes.get(name + ".dll.bytes", ""));
+	const String exp_label = expected.is_empty() ? String("none") : expected;
+	const String act_label = actual.is_empty() ? String("missing") : actual;
+
+	if (ctx->disabled_modules.has(name)) {
+		ctx->fallback_modules.push_back(name);
+		print_line("LEANCLR_AOT_HOTFIX_FALLBACK module=" + name + " expected=" + exp_label + " actual=" + act_label + " reason=disabled_by_manifest");
+		return 0;
+	}
+	if (!hex_sha256_equal(expected, actual)) {
+		ctx->fallback_modules.push_back(name);
+		print_line("LEANCLR_AOT_HOTFIX_FALLBACK module=" + name + " expected=" + exp_label + " actual=" + act_label);
+		return 0;
+	}
+	ctx->active_modules.push_back(name);
+	return 1;
+}
+
+int32_t aot_ref_module_check_cb(void *user_data, const char *module_name, const char *expected_sha256, uint32_t) {
+	auto *ctx = static_cast<AotFilterContext *>(user_data);
+	if (!module_name || !*module_name) {
+		return 1;
+	}
+	const String name = String::utf8(module_name);
+	if (ctx->disabled_modules.has(name)) {
+		return 0;
+	}
+	if (expected_sha256 && *expected_sha256) {
+		const String expected = String::utf8(expected_sha256);
+		const String actual = String(payload_hashes.get(name + ".dll.bytes", ""));
+		if (!hex_sha256_equal(expected, actual)) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+const void *select_aot_modules() {
+	LeanclrGodotAotFilterSummary summary{};
+	if (bool(payload_manifest.get("disable_aot", false))) {
+		const void *modules_data = leanclr_godot_build_aot_modules(1, nullptr, nullptr, nullptr, &summary);
+		print_line("LEANCLR_AOT_STATUS mode=disabled_by_manifest active_modules=0 fallback_modules=all active_method_defs=0 active_generics=0");
+		return modules_data;
+	}
+
+	AotFilterContext ctx;
+	Variant disabled_var = payload_manifest.get("disabled_aot_modules", Array());
+	if (disabled_var.get_type() == Variant::ARRAY) {
+		Array disabled_arr = disabled_var;
+		for (int i = 0; i < disabled_arr.size(); ++i) {
+			String mod = String(disabled_arr[i]).strip_edges();
+			if (!mod.is_empty()) {
+				ctx.disabled_modules[mod] = true;
+			}
+		}
+	}
+
+	const void *modules_data = leanclr_godot_build_aot_modules(0, aot_module_filter_cb, aot_ref_module_check_cb, &ctx, &summary);
+	const String mode = summary.active_module_count > 0 ? "mixed" : "interpreter";
+	print_line("LEANCLR_AOT_STATUS mode=" + mode +
+			" active_modules=" + join_csv_or_none(ctx.active_modules) +
+			" fallback_modules=" + join_csv_or_none(ctx.fallback_modules) +
+			" active_method_defs=" + uitos(summary.active_method_def_count) +
+			" active_generics=" + uitos(summary.active_generic_count));
+	return modules_data;
+}
 
 bool validate_payload() {
-	const String manifest_path = "res://.leanclr/manifest.json";
+	payload_hashes.clear();
+	payload_manifest.clear();
+	payload_root = FileAccess::exists("user://.leanclr/manifest.json") ? "user://.leanclr/" : "res://.leanclr/";
+	print_line("LEANCLR_PAYLOAD_ROOT root=" + payload_root);
+	const String manifest_path = payload_root + "manifest.json";
 	Ref<FileAccess> manifest_file = FileAccess::open(manifest_path, FileAccess::READ);
 	if (manifest_file.is_null() || manifest_file->get_length() > 512 * 1024) {
 		return false;
@@ -72,21 +206,24 @@ bool validate_payload() {
 		}
 		payload_hashes[source] = hash;
 	}
-	const String aot_hash = leanclr_godot_aot_assembly_sha256();
-	if (!aot_hash.is_empty() && String(payload_hashes.get("DemoLogic.dll.bytes", "")) != aot_hash) {
-		return false;
+	payload_manifest = manifest;
+	if (bool(manifest.get("trimmed", false))) {
+		return String(payload_hashes.get("GodotSharp.dll.bytes", "")).length() == 64 &&
+				String(payload_hashes.get("System.Private.CoreLib.dll.bytes", "")).length() == 64;
 	}
 #ifdef WEB_ENABLED
 	const unsigned corelib_contract = 4;
 #else
 	const unsigned corelib_contract = 3;
 #endif
-	return String(payload_hashes.get("GodotSharp.dll.bytes", "")) == leanclr_godot_contract(2) &&
-			String(payload_hashes.get("System.Private.CoreLib.dll.bytes", "")) == leanclr_godot_contract(corelib_contract);
+	return hex_sha256_equal(String(payload_hashes.get("GodotSharp.dll.bytes", "")), leanclr_godot_contract(2)) &&
+			hex_sha256_equal(String(payload_hashes.get("System.Private.CoreLib.dll.bytes", "")), leanclr_godot_contract(corelib_contract));
 }
 
 [[noreturn]] void fail(const char *method, LeanclrException *exception = nullptr) {
-	print_line(String("LEANCLR_GODOT_FATAL managed boundary failed: ") + method);
+	String fatal_msg = String("LEANCLR_GODOT_FATAL managed boundary failed: ") + method;
+	print_line(fatal_msg);
+	String managed_msg;
 	if (exception && report_exception) {
 		uint64_t slots[3]{};
 		char16_t text[1024]{};
@@ -99,8 +236,13 @@ bool validate_payload() {
 		leanclr_push_argument(args, &offset, &capacity, sizeof(capacity));
 		LeanclrException *report_error = nullptr;
 		leanclr_invoke_with_buffer(report_exception, args, nullptr, &report_error);
-		print_line(String("LEANCLR_MANAGED_EXCEPTION ") + String::utf16(text));
+		managed_msg = String("LEANCLR_MANAGED_EXCEPTION ") + String::utf16(text);
+		print_line(managed_msg);
 	}
+#if defined(WEB_ENABLED) && defined(__EMSCRIPTEN__) && defined(MODULE_MINIGAME_SDK_ENABLED)
+	String report = managed_msg.is_empty() ? fatal_msg : (fatal_msg + "\n" + managed_msg);
+	godot_js_mg_report_log("error", report.utf8().get_data());
+#endif
 	std::fprintf(stderr, "LEANCLR_GODOT_FATAL managed boundary failed: %s\n", method);
 	std::fflush(stderr);
 	// Static destruction would call Godot callbacks after VM caches are gone.
@@ -112,7 +254,7 @@ int32_t load_file(void *, const char *name, const char *extension, LeanclrEngine
 	if (String(extension) != "dll" || assembly.contains("/") || assembly.contains("\\") || assembly.contains("..")) {
 		return 0;
 	}
-	String path = "res://.leanclr/" + assembly + ".dll.bytes";
+	String path = payload_root + assembly + ".dll.bytes";
 	if (!FileAccess::exists(path)) {
 		return 0;
 	}
@@ -123,7 +265,7 @@ int32_t load_file(void *, const char *name, const char *extension, LeanclrEngine
 	auto *bytes = memnew(Vector<uint8_t>(file->get_buffer(file->get_length())));
 	uint8_t digest[32];
 	if (CryptoCore::sha256(bytes->ptr(), bytes->size(), digest) != OK ||
-			String(payload_hashes.get(assembly + ".dll.bytes", "")) != String::hex_encode_buffer(digest, 32)) {
+			!hex_sha256_equal(String(payload_hashes.get(assembly + ".dll.bytes", "")), String::hex_encode_buffer(digest, 32))) {
 		memdelete(bytes);
 		return -1;
 	}
@@ -198,7 +340,7 @@ bool initialize() {
 	config.current_thread_id = thread_id;
 	config.assembly_name = "LeanClr.Bootstrap";
 	config.entry_type = "LeanClr.Bootstrap";
-	config.aot_modules = leanclr_godot_m1_modules();
+	config.aot_modules = select_aot_modules();
 	LeanclrEngineError error{};
 	if (leanclr_engine_start(&config, &session, &error) != LEANCLR_ENGINE_OK) {
 		std::fprintf(stderr, "LEANCLR_GODOT_START_FAILED %s\n", error.message);
@@ -240,11 +382,12 @@ bool initialize() {
 
 void shutdown() {
 	if (session) {
-#ifdef WEB_ENABLED
+#if defined(WEB_ENABLED) && defined(__EMSCRIPTEN__)
 		print_line("LEANCLR_WASM_MEMORY bytes=" + itos(emscripten_get_heap_size()));
 #endif
 		LeanclrEngineError error{};
 		leanclr_engine_stop(session, &error);
+		print_line("LEANCLR_AOT_HIT_SUMMARY hit_count=" + uitos(leanclr_godot_aot_hit_count()));
 		uint64_t steps = 0;
 		uint64_t benchmarks = 0;
 		if (leanclr_godot_aot_counters(&steps, &benchmarks)) {
