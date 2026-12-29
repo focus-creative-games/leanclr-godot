@@ -3,12 +3,19 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--godot-mono', type=Path, default=ROOT.parent / 'Godot_v4.7.2-stable_mono_win64')
+default_godot = (
+    Path('/Applications/Godot_mono.app/Contents/MacOS/Godot')
+    if platform.system() == 'Darwin'
+    else ROOT.parent / 'Godot_v4.7.2-stable_mono_win64'
+)
+parser.add_argument('--godot-mono', type=Path, default=default_godot)
+parser.add_argument('--dotnet', type=str, default='dotnet')
 parser.add_argument('--sample', type=Path, default=ROOT / 'samples/dotnet')
 args = parser.parse_args()
 build = ROOT / 'build/m1'
@@ -18,10 +25,19 @@ build.mkdir(parents=True, exist_ok=True)
 <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
 <Deterministic>true</Deterministic><DebugType>none</DebugType>
 </PropertyGroup></Project>''', encoding='utf-8')
-godot = args.godot_mono / 'Godot_v4.7.2-stable_mono_win64_console.exe'
+if args.godot_mono.is_file():
+    godot = args.godot_mono
+elif args.godot_mono.suffix == '.app' and (args.godot_mono / 'Contents/MacOS/Godot').is_file():
+    godot = args.godot_mono / 'Contents/MacOS/Godot'
+else:
+    godot = args.godot_mono / 'Godot_v4.7.2-stable_mono_win64_console.exe'
 generated = build / 'glue/GodotSharp/GodotSharp/Generated'
 if not generated.exists():
-    subprocess.run([str(godot), '--headless', '--editor', '--generate-mono-glue', str(build / 'glue')], check=True)
+    glue_cmd = [str(godot), '--headless']
+    if platform.system() == 'Windows':
+        glue_cmd.append('--editor')
+    glue_cmd += ['--generate-mono-glue', str(build / 'glue')]
+    subprocess.run(glue_cmd, cwd=build, check=True)
 source = ROOT / 'extern/godot/modules/mono/glue/GodotSharp'
 stage = build / 'managed/GodotSharp'
 stage.mkdir(parents=True, exist_ok=True)
@@ -88,6 +104,18 @@ obj.write_text(obj.read_text().replace('var nativeConstructor = NativeFuncs.godo
     'var nativeConstructor = (delegate* unmanaged<godot_bool, IntPtr>)(void*)NativeFuncs.godotsharp_get_class_constructor(typeSelf);')
     .replace('_memoryOwn = memoryOwn;', '_memoryOwn = memoryOwn;\n            NativePtr = PublicationConstruction.Take(GetType());'), encoding='utf-8')
 internal_analyzer = source / 'Godot.SourceGenerators.Internal/bin/Debug/netstandard2.0/Godot.SourceGenerators.Internal.dll'
+sdk_versions_props = ROOT / 'extern/godot/modules/mono/SdkPackageVersions.props'
+if not sdk_versions_props.is_file():
+    import importlib.util
+    import sys
+    ba_path = ROOT / 'extern/godot/modules/mono/build_scripts/build_assemblies.py'
+    spec = importlib.util.spec_from_file_location('godot_build_assemblies', ba_path)
+    ba_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ba_mod
+    spec.loader.exec_module(ba_mod)
+    ba_mod.generate_sdk_package_versions()
+if not internal_analyzer.is_file():
+    subprocess.run([args.dotnet, 'build', str(source / 'Godot.SourceGenerators.Internal/Godot.SourceGenerators.Internal.csproj'), '-c', 'Debug', '--nologo'], check=True)
 project = f'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework><AssemblyName>GodotSharp</AssemblyName>
@@ -102,7 +130,7 @@ project = f'''<Project Sdk="Microsoft.NET.Sdk">
   </ItemGroup>
 </Project>'''
 (stage / 'GodotSharp.csproj').write_text(project, encoding='utf-8')
-subprocess.run(['dotnet', 'build', str(stage / 'GodotSharp.csproj'), '-c', 'Release', '--nologo'], check=True)
+subprocess.run([args.dotnet, 'build', str(stage / 'GodotSharp.csproj'), '-c', 'Release', '--nologo'], check=True)
 print('M1 publication GodotSharp built in', stage / 'bin/Release/net10.0')
 fixture = build / 'signature-fixture'
 fixture.mkdir(parents=True, exist_ok=True)
@@ -131,7 +159,7 @@ public static unsafe class AdditionalSignatures {
  <ItemGroup><Reference Include="GodotSharp"><HintPath>{stage.as_posix()}/bin/Release/net10.0/GodotSharp.dll</HintPath></Reference>
  <Analyzer Include="{internal_analyzer.as_posix()}" /></ItemGroup>
 </Project>''', encoding='utf-8')
-subprocess.run(['dotnet', 'build', str(fixture / 'Signatures.csproj'), '-c', 'Release', '--nologo'], check=True)
+subprocess.run([args.dotnet, 'build', str(fixture / 'Signatures.csproj'), '-c', 'Release', '--nologo'], check=True)
 game = build / 'managed/Gameplay'
 game.mkdir(parents=True, exist_ok=True)
 source_files = sorted(args.sample.glob('*.cs'))
@@ -143,11 +171,13 @@ for old in game.glob('*.cs'):
 for source_file in source_files:
     shutil.copyfile(source_file, game / source_file.name)
 public_analyzer = ROOT / 'extern/godot/modules/mono/editor/Godot.NET.Sdk/Godot.SourceGenerators/bin/Debug/netstandard2.0/Godot.SourceGenerators.dll'
+if not public_analyzer.is_file():
+    subprocess.run([args.dotnet, 'build', str(ROOT / 'extern/godot/modules/mono/editor/Godot.NET.Sdk/Godot.SourceGenerators/Godot.SourceGenerators.csproj'), '-c', 'Debug', '--nologo'], check=True)
 logic = build / 'managed/DemoLogic'
 logic.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(ROOT / 'managed/DemoLogic/Motion.cs', logic / 'Motion.cs')
 (logic / 'DemoLogic.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>', encoding='utf-8')
-subprocess.run(['dotnet', 'build', str(logic / 'DemoLogic.csproj'), '-c', 'Release', '--nologo'], check=True)
+subprocess.run([args.dotnet, 'build', str(logic / 'DemoLogic.csproj'), '-c', 'Release', '--nologo'], check=True)
 (game / 'Gameplay.csproj').write_text(f'''<Project Sdk="Microsoft.NET.Sdk">
  <PropertyGroup><TargetFramework>net10.0</TargetFramework><GodotProjectDir>{game.as_posix()}/</GodotProjectDir><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup>
  <ItemGroup><CompilerVisibleProperty Include="GodotProjectDir" />
@@ -155,13 +185,13 @@ subprocess.run(['dotnet', 'build', str(logic / 'DemoLogic.csproj'), '-c', 'Relea
  <Reference Include="DemoLogic"><HintPath>{logic.as_posix()}/bin/Release/net10.0/DemoLogic.dll</HintPath></Reference>
  <Analyzer Include="{public_analyzer.as_posix()}" /><AssemblyMetadata Include="M0Revision" Value="1" /></ItemGroup>
 </Project>''', encoding='utf-8')
-subprocess.run(['dotnet', 'build', str(game / 'Gameplay.csproj'), '-c', 'Release', '--nologo'], check=True)
+subprocess.run([args.dotnet, 'build', str(game / 'Gameplay.csproj'), '-c', 'Release', '--nologo'], check=True)
 bootstrap = build / 'managed/Bootstrap'
 bootstrap.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(ROOT / 'managed/m1/Bootstrap.cs', bootstrap / 'Bootstrap.cs')
 inspector = ROOT / 'tools/managed-info/bin/Release/net10.0/ManagedInfo.dll'
-subprocess.run(['dotnet', 'build', str(ROOT / 'tools/managed-info/ManagedInfo.csproj'), '-c', 'Release', '--nologo'], check=True)
-scripts = json.loads(subprocess.check_output(['dotnet', str(inspector), '--scripts', str(game / 'bin/Release/net10.0/Gameplay.dll')], text=True))
+subprocess.run([args.dotnet, 'build', str(ROOT / 'tools/managed-info/ManagedInfo.csproj'), '-c', 'Release', '--nologo'], check=True)
+scripts = json.loads(subprocess.check_output([args.dotnet, str(inspector), '--scripts', str(game / 'bin/Release/net10.0/Gameplay.dll')], text=True))
 registration = ['namespace LeanClr { public static partial class Bootstrap { static partial void RegisterScripts() {']
 for script in scripts:
     factory = 'null' if script['abstractType'] else '() => new global::' + script['type'] + '()'
@@ -174,7 +204,7 @@ registration.append('} } }')
  <ItemGroup><Reference Include="GodotSharp"><HintPath>{stage.as_posix()}/bin/Release/net10.0/GodotSharp.dll</HintPath></Reference>
  <Reference Include="Gameplay"><HintPath>{game.as_posix()}/bin/Release/net10.0/Gameplay.dll</HintPath></Reference></ItemGroup>
 </Project>''', encoding='utf-8')
-subprocess.run(['dotnet', 'build', str(bootstrap / 'Bootstrap.csproj'), '-c', 'Release', '--nologo'], check=True)
+subprocess.run([args.dotnet, 'build', str(bootstrap / 'Bootstrap.csproj'), '-c', 'Release', '--nologo'], check=True)
 inputs = [p for pattern in ['*.cs', '*.csproj', '*.tscn', '*.tres', 'project.godot'] for p in args.sample.glob(pattern)]
 inputs.append(ROOT / 'managed/DemoLogic/Motion.cs')
 (build / 'managed-inputs.json').write_text(json.dumps({'sample': str(args.sample.resolve()),
